@@ -145,9 +145,9 @@ textarea{min-height:120px;resize:vertical}
     <span class="edit-only tools" id="editTools">
       <button class="btn primary" id="addTableBtn" type="button">+ Table</button>
       <button class="btn" id="renamePageBtn" type="button">Rename page</button>
-      <button class="btn" id="exportBtn" type="button" title="Download data.json to commit to your repo">Export data.json</button>
+      <button class="btn" id="exportBtn" type="button" title="Download a backup copy of the current data">Export backup</button>
       <button class="btn" id="importBtn" type="button">Import</button>
-      <button class="btn" id="reloadBtn" type="button" title="Replace browser copy with data.json from the site">Load data.json</button>
+      <button class="btn" id="reloadBtn" type="button" title="Replace browser copy with the latest shared data">Reload shared data</button>
       <button class="btn danger" id="resetBtn" type="button">Reset</button>
       <input type="file" id="importFile" accept="application/json,.json" hidden>
     </span>
@@ -192,15 +192,12 @@ textarea{min-height:120px;resize:vertical}
         <span class="hint" id="srcHint"></span>
       </label>
       <div class="field" style="display:grid;gap:.3rem">
-        <span style="font-size:.88rem;font-weight:600">Or pick a file from your repo folder</span>
-        <div class="row">
-          <input type="text" id="itemFolder" aria-label="Folder in repo" style="max-width:9rem;border:1px solid var(--line);border-radius:6px;padding:.4rem .5rem;background:var(--bg)">
-          <input type="file" id="itemFile">
-        </div>
-        <p class="hint">The path becomes folder + file name. Keep the file in that folder of your repo so it shows once hosted.</p>
+        <span style="font-size:.88rem;font-weight:600">Or upload a file</span>
+        <input type="file" id="itemFile">
+        <p class="hint">Uploaded files publish live for everyone as soon as you save.</p>
       </div>
       <label class="check" id="embedWrap"><input type="checkbox" id="itemEmbed">
-        <span>Embed the picked image inside the page data (no separate file needed; best for small images under 1 MB)</span></label>
+        <span>Embed the picked image inside the page data instead of uploading it (best for small images under 1 MB)</span></label>
       <label class="field">Caption (optional)
         <input type="text" id="itemCaption" placeholder="Short description">
       </label>
@@ -221,14 +218,22 @@ textarea{min-height:120px;resize:vertical}
   <p id="viewerCaption"></p>
 </dialog>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
 (() => {
 const STORAGE_KEY = 'mediaTables.v1';
+const PASS_KEY = STORAGE_KEY + '.pass';
+const SUPABASE_URL = 'https://ycatpplmqacdhdpmffzd.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_8KJELPKJiUoCyUJ17vZSqQ_xWTYJHiQ';
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = s => document.querySelector(s);
 const uid = () => Math.random().toString(36).slice(2, 10);
 const clone = o => JSON.parse(JSON.stringify(o));
 let state = null;
 let editMode = false;
+function getPass(){ try{ return sessionStorage.getItem(PASS_KEY); }catch(e){ return null; } }
+function setPass(p){ try{ sessionStorage.setItem(PASS_KEY, p); }catch(e){} }
+function clearPass(){ try{ sessionStorage.removeItem(PASS_KEY); }catch(e){} }
 
 /* ---------- helpers ---------- */
 function h(tag, attrs, ...kids){
@@ -269,19 +274,54 @@ function defaultState(){
   t.rows[0].cells[t.columns[0].id] = [{type:'text', value:'Turn on Edit mode, then click any cell to add text, images or videos.'}];
   return { title: 'Media Tables', tables: [t] };
 }
-async function loadDataJson(){
+async function loadFromSupabase(){
   try{
-    const r = await fetch('data.json', {cache:'no-store'});
-    if (!r.ok) return null;
-    const d = await r.json();
-    return d && Array.isArray(d.tables) ? d : null;
+    const { data, error } = await sb.from('site_data').select('data').eq('id', 1).single();
+    if (error || !data) return null;
+    return (data.data && Array.isArray(data.data.tables)) ? data.data : null;
   }catch(e){ return null; }
 }
-function save(){
-  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); setStatus('Saved in this browser. Export data.json to publish changes.'); }
-  catch(e){ setStatus('Could not save in this browser: storage is full. Use file paths instead of embedding images, then export data.json.', true); }
+async function pushState(){
+  const pass = getPass();
+  if (!pass) return;
+  const { error } = await sb.rpc('update_site_data', { passphrase: pass, new_data: state });
+  if (error){
+    clearPass();
+    setStatus('Could not publish your change (wrong or expired passphrase). Turn Edit mode off and on to re-enter it.', true);
+  } else {
+    setStatus('Saved — visible to everyone now.');
+  }
 }
-function commit(){ save(); render(); }
+function save(){
+  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch(e){ setStatus('Could not cache in this browser: storage is full.', true); }
+}
+function commit(){ save(); render(); pushState(); }
+function subscribeRealtime(){
+  sb.channel('site_data_changes')
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'site_data', filter: 'id=eq.1' }, payload => {
+      const incoming = payload.new && payload.new.data;
+      if (!incoming || !Array.isArray(incoming.tables)) return;
+      if (JSON.stringify(incoming) === JSON.stringify(state)) return;
+      if ($('#cellDlg').open || $('#itemDlg').open) return;
+      state = incoming;
+      save();
+      render();
+      setStatus('Updated by someone else just now.');
+    })
+    .subscribe();
+}
+async function verifyAndSetPassphrase(){
+  let pass = getPass();
+  if (!pass){
+    pass = prompt('Enter the shared edit passphrase to turn on Edit mode:');
+    if (!pass) return false;
+  }
+  const { error } = await sb.rpc('update_site_data', { passphrase: pass, new_data: state });
+  if (error){ setStatus('Wrong passphrase.', true); clearPass(); return false; }
+  setPass(pass);
+  return true;
+}
 
 /* ---------- table operations ---------- */
 function addColumn(t, at){
@@ -481,7 +521,6 @@ function openItemEditor(type, item, index){
     ? 'This image is embedded. Leave the path empty to keep it, or enter a path to replace it.' : '';
   itemCtx.keepEmbedded = item && item.src && item.src.startsWith('data:') ? item.src : null;
   $('#itemCaption').value = (item && item.caption) || '';
-  $('#itemFolder').value = type === 'image' ? 'images/' : 'videos/';
   $('#itemFile').value = '';
   $('#itemFile').accept = type === 'image' ? 'image/*' : 'video/*';
   $('#itemEmbed').checked = false;
@@ -508,20 +547,19 @@ $('#itemFile').addEventListener('change', e => {
   const f = e.target.files[0];
   if (!f) return;
   pendingFile = f;
-  let folder = $('#itemFolder').value.trim();
-  if (folder && !folder.endsWith('/')) folder += '/';
-  $('#itemSrc').value = folder + f.name;
+  $('#itemSrc').value = '';
   updatePreview();
-});
-$('#itemFolder').addEventListener('input', () => {
-  if (!pendingFile) return;
-  let folder = $('#itemFolder').value.trim();
-  if (folder && !folder.endsWith('/')) folder += '/';
-  $('#itemSrc').value = folder + pendingFile.name;
 });
 const readDataUrl = f => new Promise((res, rej) => {
   const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f);
 });
+async function uploadToStorage(file){
+  const path = `${Date.now()}-${uid()}-${file.name}`.replace(/\s+/g, '_');
+  const { error } = await sb.storage.from('media').upload(path, file, { upsert: false });
+  if (error) throw error;
+  const { data } = sb.storage.from('media').getPublicUrl(path);
+  return data.publicUrl;
+}
 $('#saveItemBtn').addEventListener('click', async () => {
   const {type, index} = itemCtx;
   let item;
@@ -534,6 +572,11 @@ $('#saveItemBtn').addEventListener('click', async () => {
     if (type === 'image' && $('#itemEmbed').checked && pendingFile){
       if (pendingFile.size > 1024 * 1024 && !confirm('This image is larger than 1 MB. Embedding it may fill browser storage and make data.json big. Embed anyway?')) return;
       src = await readDataUrl(pendingFile);
+    } else if (!src && pendingFile){
+      setStatus('Uploading ' + pendingFile.name + '…');
+      try{ src = await uploadToStorage(pendingFile); }
+      catch(err){ setStatus(''); alert('Upload failed: ' + err.message); return; }
+      setStatus('');
     }
     if (!src && itemCtx.keepEmbedded) src = itemCtx.keepEmbedded;
     if (!src){ alert('Enter a file path or URL, or pick a file.'); return; }
@@ -557,7 +600,13 @@ document.querySelectorAll('dialog').forEach(d => {
 });
 
 /* ---------- toolbar ---------- */
-$('#editToggle').addEventListener('change', e => {
+$('#editToggle').addEventListener('change', async e => {
+  if (e.target.checked){
+    const ok = await verifyAndSetPassphrase();
+    if (!ok){ e.target.checked = false; return; }
+  } else {
+    clearPass();
+  }
   editMode = e.target.checked;
   try{ localStorage.setItem(STORAGE_KEY + '.edit', editMode ? '1' : '0'); }catch(err){}
   render();
@@ -577,7 +626,7 @@ $('#exportBtn').addEventListener('click', () => {
   const a = h('a', {href: url, download: 'data.json'});
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
-  setStatus('data.json downloaded. Put it next to index.html in your repo, then commit and push.');
+  setStatus('data.json downloaded as a backup copy. Changes you make here already publish live automatically.');
 });
 $('#importBtn').addEventListener('click', () => $('#importFile').click());
 $('#importFile').addEventListener('change', async e => {
@@ -591,15 +640,15 @@ $('#importFile').addEventListener('change', async e => {
   }catch(err){ alert('This file is not a valid data.json export.'); }
 });
 $('#reloadBtn').addEventListener('click', async () => {
-  const d = await loadDataJson();
-  if (!d){ alert('data.json was not found next to this page. If you opened the file directly from disk, run a local server (see the instructions) or use Import instead.'); return; }
-  if (!confirm('Replace the tables in this browser with data.json?')) return;
-  state = d; commit(); setStatus('Loaded data.json.');
+  const d = await loadFromSupabase();
+  if (!d){ alert('Could not reach the shared site data. Check your connection and try again.'); return; }
+  if (!confirm('Replace the tables in this browser with the latest shared data?')) return;
+  state = d; save(); render(); setStatus('Loaded the latest shared data.');
 });
 $('#resetBtn').addEventListener('click', async () => {
-  if (!confirm('Discard the copy saved in this browser? Unexported changes will be lost.')) return;
+  if (!confirm('Discard the copy saved in this browser and reload from the shared site?')) return;
   try{ localStorage.removeItem(STORAGE_KEY); }catch(e){}
-  state = (await loadDataJson()) || defaultState();
+  state = (await loadFromSupabase()) || defaultState();
   render(); setStatus('Reset done.');
 });
 
@@ -608,9 +657,18 @@ $('#resetBtn').addEventListener('click', async () => {
   let saved = null;
   try{ saved = JSON.parse(localStorage.getItem(STORAGE_KEY)); }catch(e){}
   try{ editMode = localStorage.getItem(STORAGE_KEY + '.edit') === '1'; }catch(e){}
-  state = (saved && Array.isArray(saved.tables)) ? saved : ((await loadDataJson()) || defaultState());
+  state = (saved && Array.isArray(saved.tables)) ? saved : defaultState();
   if (!state.title) state.title = 'Media Tables';
+  if (editMode && !getPass()) editMode = false;
   render();
+  const remote = await loadFromSupabase();
+  if (remote){
+    state = remote;
+    save();
+    if (!state.title) state.title = 'Media Tables';
+    render();
+  }
+  subscribeRealtime();
 })();
 })();
 </script>
